@@ -62,8 +62,7 @@ function privateEntry() {
   return `<fieldset class="payout" aria-describedby="payout-policy"><legend>소속 및 지급 정보</legend>
     <p id="payout-policy">이예준(leeyejoon@snu.ac.kr)만 평가 연락·자문료 지급을 위해 정보를 확인하며, 전화번호·계좌번호는 지급 완료 후 30일 이내 삭제합니다.</p><div class="payout-grid">${privateFields.map(([id,title,type])=>
       `<label for="${id}">${title}<input id="${id}" type="${type}" required spellcheck="false"${id==='account'?' inputmode="tel"':''}></label>`).join('')}</div>
-    <p class="desc">전화번호는 숫자 8~15자리(하이픈 포함 최대 24자), 계좌번호는 숫자 6~32자리(하이픈 포함 최대 40자)로 입력하세요.</p>
-    <p class="desc">이미 지급 정보를 제출했다면 새로 제출하지 마세요. 처음 사용한 브라우저에서 ‘이어서 평가’를 선택하세요. 접수 여부가 불확실하면 이전 탭의 안내를 따르거나 담당자에게 문의해 주세요. ${privateContact}</p></fieldset>`;
+    </fieldset>`;
 }
 // This is a local return shortcut, not authorization or a remote name directory.
 const registered=prefix+'registered-v1:', recovery=prefix+'ack-recovery-v1:';
