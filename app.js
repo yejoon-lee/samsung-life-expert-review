@@ -21,18 +21,36 @@ class SubmissionResponse extends Error {
   constructor(status){super('Unconfirmed');this.status=status}
 }
 class RetryStorageUnavailable extends Error {}
-function reserveProfile(reviewer) {
-  // Only an opaque replay key survives re-entry. The server binds it to the fields.
-  const key=prefix+'pending-profile:'+reviewer;
+const pendingKeyFor=id=>prefix+'pending-profile:'+id;
+const originalTab='이 이름의 등록이 진행 중이거나 접수 여부가 확인되지 않았습니다. 새로 제출하지 말고 처음 사용한 탭에서 확인해 주세요. '+privateContact;
+function releaseProfile({key,id}){
   try{
-    const prior=sessionStorage.getItem(key), id=prior??newSubmissionId();
+    if(localStorage.getItem(key)===id)localStorage.removeItem(key);
+    // If removal failed, keep the owner's retry identity for recovery.
+    if(localStorage.getItem(key)!==id && sessionStorage.getItem(key)===id)sessionStorage.removeItem(key);
+  }catch{}
+}
+function reserveProfile(reviewer) {
+  // Under the reviewer's Web Lock: the shared token blocks new IDs, but is
+  // neither a receipt nor a source of retry identity for another tab.
+  const key=pendingKeyFor(reviewer);
+  let prior,shared,id;
+  try{
+    prior=sessionStorage.getItem(key);shared=localStorage.getItem(key);
+    if(shared!==null && shared!==prior)throw new EntryNotice(originalTab);
+    id=prior??newSubmissionId();
     if(!/^[a-f0-9]{32}$/.test(id))throw Error();
     if(prior===null)sessionStorage.setItem(key,id);
+    if(sessionStorage.getItem(key)!==id)throw Error();
+    if(shared===null)localStorage.setItem(key,id);
+    if(localStorage.getItem(key)!==id)throw Error();
     return {id,key,fresh:prior===null};
-  }catch{throw new RetryStorageUnavailable()}
-}
-function releaseProfile(attempt){
-  try{if(sessionStorage.getItem(attempt.key)===attempt.id)sessionStorage.removeItem(attempt.key)}catch{}
+  }catch(error){
+    if(error instanceof EntryNotice)throw error;
+    // Nothing was sent. Never discard a reservation from an earlier dispatch.
+    if(id && prior===null && shared===null)releaseProfile({key,id});
+    throw new RetryStorageUnavailable();
+  }
 }
 async function postSubmission(path,values,submissionId,signal) {
   const response=await fetch(apiBase+path,{method:'POST',credentials:'omit',cache:'no-store',referrerPolicy:'no-referrer',redirect:'error',
@@ -45,29 +63,47 @@ function privateEntry() {
     <p id="payout-policy">이예준(leeyejoon@snu.ac.kr)만 평가 연락·자문료 지급을 위해 정보를 확인하며, 전화번호·계좌번호는 지급 완료 후 30일 이내 삭제합니다.</p><div class="payout-grid">${privateFields.map(([id,title,type])=>
       `<label for="${id}">${title}<input id="${id}" type="${type}" required spellcheck="false"${id==='account'?' inputmode="tel"':''}></label>`).join('')}</div>
     <p class="desc">전화번호는 숫자 8~15자리(하이픈 포함 최대 24자), 계좌번호는 숫자 6~32자리(하이픈 포함 최대 40자)로 입력하세요.</p>
-    <p class="desc">이미 제출했는데 접수 여부를 모른다면 이전 탭에서 같은 이름과 같은 내용을 사용하세요. 이전 탭을 닫았거나 원래 입력 내용을 모르면 새로 제출하지 마세요. ${privateContact}</p></fieldset>`;
+    <p class="desc">이미 지급 정보를 제출했다면 새로 제출하지 마세요. 처음 사용한 브라우저에서 ‘이어서 평가’를 선택하세요. 접수 여부가 불확실하면 이전 탭의 안내를 따르거나 담당자에게 문의해 주세요. ${privateContact}</p></fieldset>`;
 }
-function enter() {
-  item=null;
+// This is a local return shortcut, not authorization or a remote name directory.
+const registered=prefix+'registered-v1:', recovery=prefix+'ack-recovery-v1:';
+const acknowledgedHere=new Map();
+const unavailable='이 브라우저에서 등록 내역을 확인할 수 없습니다. 이미 지급 정보를 제출했다면 다시 제출하지 말고, 처음 사용한 기기와 브라우저에서 등록한 이름을 입력해 주세요. '+privateContact;
+const unsaved='지급 정보는 접수되었지만 이 브라우저에 등록 표시를 저장하지 못했습니다. 다시 제출하지 마세요. 이 탭을 닫지 말고 저장 공간을 확인한 뒤 이름만 입력해 주세요. '+privateContact;
+function defaultEntryMode(){
+  if(acknowledgedHere.size)return 'return';
+  try{for(let i=0;i<localStorage.length;i++)if(localStorage.key(i)?.startsWith(registered))return 'return';
+    for(let i=0;i<sessionStorage.length;i++)if(sessionStorage.key(i)?.startsWith(recovery))return 'return';
+  }catch{}
+  return 'first';
+}
+function enter(mode=defaultEntryMode(),notice='') {
+  item=null;profileReceived=false;
+  if(who)who={group:who.group,id:who.id}; // Changing evaluator also closes the previous view.
+  const first=mode==='first';
   $('#app').innerHTML=`<div class="wrap entry"><div class="kicker">외부 전문가 평가</div><h1>평가자 정보</h1>
-    <p>소속 및 지급 정보를 제출하거나, 진료과와 이름만 입력하고 담당 문항 10개를 평가할 수 있습니다.</p>
-    <form id="profile" class="entryform" autocomplete="off"><fieldset><legend>담당 진료과</legend><div class="opts">${Object.entries(dept).map(([g,n])=>`<label class="opt"><input type="radio" name="dept" value="${g}" ${who?.group===g?'checked':''} required>${n}</label>`).join('')}</div></fieldset>
-    <label class="lab" for="alias">평가자 이름</label><input id="alias" type="text" maxlength="80" required spellcheck="false" placeholder="이름을 입력하세요">
-    <p class="desc">같은 브라우저에서 같은 이름을 입력하면 이전 채점을 이어갈 수 있습니다.</p>
-    ${privateEntry()}
-    <div class="action"><button class="primary" type="submit">지급 정보 제출 후 문항 목록 열기 →</button>
-    <button id="skip-intake" type="submit" formnovalidate>이름·진료과만으로 채점 시작 / 이어하기</button></div>
+    <p>처음 참여할 때만 진료과와 지급 정보를 등록합니다. 다음부터는 같은 기기와 브라우저에서 이름만 입력하세요.</p>
+    <div class="entry-modes" role="group" aria-label="참여 방법"><button type="button" id="first-mode" aria-pressed="${first}">처음 참여</button><button type="button" id="return-mode" aria-pressed="${!first}">이어서 평가</button></div>
+    <form id="profile" class="entryform" autocomplete="off" aria-label="${first?'처음 참여':'이어서 평가'}">
+    ${first?`<fieldset><legend>담당 진료과</legend><div class="opts">${Object.entries(dept).map(([g,n])=>`<label class="opt"><input type="radio" name="dept" value="${g}" required>${n}</label>`).join('')}</div></fieldset>`:''}
+    <label class="lab" for="alias">평가자 이름</label><input id="alias" type="text" maxlength="80" required spellcheck="false" placeholder="${first?'이름을 입력하세요':'등록할 때 사용한 이름'}">
+    ${first?privateEntry():'<p class="desc">등록한 이름으로 이 브라우저에 저장된 문항을 엽니다. 지급 정보는 다시 보내지 않습니다.</p>'}
+    <div class="action"><button class="primary" type="submit">${first?'지급 정보 제출 후 평가 시작':'이름으로 이어서 평가'} →</button></div>
     <p id="profile-status" class="msg" role="status"></p></form></div>`;
+  for(const m of ['first','return'])$('#'+m+'-mode').onclick=()=>{
+    if(!pendingProfile && m!==mode){enter(m);$('#'+m+'-mode').focus()}
+  };
+  $('#profile-status').textContent=notice;
   $('#profile').oninput=e=>{e.target.setCustomValidity?.('');$('#profile-status').textContent=''};
-  $('#profile').onsubmit=submitProfile;
+  $('#profile').onsubmit=e=>submitProfile(e,first);
 }
 function profileValues(form, withPayout) {
-  const fields=form.elements, department=fields.dept.value, name=normalize(fields.alias.value);
+  const fields=form.elements, department=fields.dept?.value, name=normalize(fields.alias.value);
   const invalid=(field,message)=>{
     field.setCustomValidity(message);form.querySelector('[role=status]').textContent=message;
     field.focus();field.reportValidity();return null;
   };
-  if(!Object.hasOwn(dept,department))return invalid(fields.dept[0],'담당 진료과를 선택해 주세요.');
+  if(withPayout && !Object.hasOwn(dept,department))return invalid(fields.dept[0],'담당 진료과를 선택해 주세요.');
   if(!name)return invalid(fields.alias,'평가자 이름을 입력해 주세요.');
   const values={name,department};
   if(withPayout)for(const [field,label] of privateFields){
@@ -88,14 +124,56 @@ function profileValues(form, withPayout) {
   }
   return values;
 }
-async function submitProfile(e) {
+class EntryNotice extends Error {}
+function durableGroup(id){
+  let g;
+  try{g=localStorage.getItem(registered+id)}catch{throw new EntryNotice(unavailable)}
+  if(g!==null && !Object.hasOwn(dept,g))throw new EntryNotice(unavailable);
+  return g;
+}
+function preflightRegistration(id,group){
+  // A different key of at least the marker's size; never manufacture a receipt.
+  const probe=prefix+'register-probe:'+id;
+  try{localStorage.setItem(probe,group);if(localStorage.getItem(probe)!==group)throw Error();localStorage.removeItem(probe)}
+  catch{throw new RetryStorageUnavailable()}
+}
+function storeRegistration(id,g){
+  // The response was acknowledged. Do not release the retry ID until readback.
+  try{localStorage.setItem(registered+id,g);if(durableGroup(id)!==g)throw Error()}
+  catch{
+    acknowledgedHere.set(id,g);
+    try{sessionStorage.setItem(recovery+id,g)}catch{}
+    throw new EntryNotice(unsaved);
+  }
+}
+function clearConfirmedRetry(id,attempt){
+  acknowledgedHere.delete(id);
+  try{
+    sessionStorage.removeItem(recovery+id);
+    if(!attempt){
+      const key=pendingKeyFor(id),token=sessionStorage.getItem(key);
+      if(token)attempt={key,id:token};
+    }
+  }catch{}
+  if(attempt)releaseProfile(attempt);
+}
+function recoveredGroup(id){
+  if(acknowledgedHere.has(id))return acknowledgedHere.get(id);
+  try{return sessionStorage.getItem(recovery+id)}catch{return null}
+}
+function hasPriorWork(id){
+  try{return who?.id===id || PUBLIC_DATA.cases.some(c=>[prefix+'named-v2:',prefix].some(base=>localStorage.getItem(base+id+':'+c.id)!==null))}
+  catch{throw new EntryNotice(unavailable)}
+}
+async function submitProfile(e,withPayout) {
   e.preventDefault();if(pendingProfile)return;
-  const form=e.currentTarget, withPayout=e.submitter?.id!=='skip-intake', values=profileValues(form,withPayout);
+  const form=e.currentTarget, values=profileValues(form,withPayout);
   if(!values)return;
   const controller=new AbortController(), from=location.hash, message=$('#profile-status');
   const current=()=>pendingProfile===controller && form.isConnected && location.hash===from;
   const setBusy=busy=>{
     for(const f of form.querySelectorAll('input,button'))f.disabled=busy;
+    $('#first-mode').disabled=$('#return-mode').disabled=busy;
     form.setAttribute('aria-busy',String(busy));
   };
   pendingProfile=controller;setBusy(true);message.textContent=withPayout?'지급 정보를 제출하고 있습니다.':'';
@@ -104,25 +182,58 @@ async function submitProfile(e) {
   try{
     const id=await digest(prefix+'name:'+values.name);
     if(!current())return;
-    if(withPayout){
-      const payload={...values,policy:intakePolicy};
-      attempt=reserveProfile(id);
-      await postSubmission('profile',payload,attempt.id,controller.signal);
+    let group,received=false;
+    const resolveEntry=async()=>{
       if(!current())return;
-      releaseProfile(attempt);
-    }
-    profileReceived=withPayout;form.reset();
-    who={alias:values.name,group:values.department,id};
+      group=durableGroup(id);
+      if(!group){
+        const g=recoveredGroup(id);
+        if(g!==null){
+          if(!Object.hasOwn(dept,g))throw new EntryNotice(unavailable);
+          if(withPayout)throw new EntryNotice(unsaved);
+          storeRegistration(id,g);group=g;
+        }
+      }
+      if(group){
+        if(withPayout)throw new EntryNotice('이 브라우저에 이미 등록된 이름입니다. 다시 제출하지 말고 ‘이어서 평가’에서 이름만 입력해 주세요. 동명이인이라면 '+privateContact);
+        clearConfirmedRetry(id);return;
+      }
+      if(!withPayout || hasPriorWork(id))throw new EntryNotice(unavailable);
+      group=values.department;
+      preflightRegistration(id,group);
+      attempt=reserveProfile(id);
+      try{await postSubmission('profile',{...values,policy:intakePolicy},attempt.id,controller.signal)}
+      catch(error){
+        // Only a first-dispatch 400 proves no write. Release under the lock.
+        if(error.status===400 && attempt.fresh)releaseProfile(attempt);
+        throw error;
+      }
+      if(!current())return;
+      storeRegistration(id,group);clearConfirmedRetry(id,attempt);received=true;
+    };
+    // Do not queue a second tab's fresh ID behind a possibly committed write.
+    if(withPayout){
+      if(!navigator.locks?.request)throw new EntryNotice('이 브라우저에서는 탭 간 중복 등록을 방지할 수 없어 지급 정보를 전송하지 않았습니다. '+privateContact);
+      await navigator.locks.request(registered+id,{ifAvailable:true},lock=>{
+        if(!lock)throw new EntryNotice(originalTab);
+        return resolveEntry();
+      });
+    }else await resolveEntry();
+    if(!current())return;
+    profileReceived=received;form.reset();
+    who={alias:values.name,group,id};
     try{sessionStorage.setItem(sess,JSON.stringify({group:who.group,id}))}catch{}
     if(assigned().some(c=>location.hash==='#case='+c.id)||location.hash==='#list')route();else location.hash='list';
   }catch(error){
     if(!current())return;
     setBusy(false);
-    if(!withPayout)message.textContent='문항 목록을 열지 못했습니다. 다시 시도해 주세요.';
-    else if(error instanceof RetryStorageUnavailable)message.textContent='이 탭에 재시도 정보를 보관할 수 없어 지급 정보를 전송하지 않았습니다. '+privateContact;
+    if(error instanceof EntryNotice){
+      if(error.message===unsaved){enter('return',unsaved);$('#alias').focus()}else message.textContent=error.message;
+    }else if(!withPayout)message.textContent=unavailable;
+    else if(error instanceof RetryStorageUnavailable)message.textContent='이 브라우저에 등록 또는 재시도 정보를 보관할 수 없어 지급 정보를 전송하지 않았습니다. '+privateContact;
     else if(error.status===400 && attempt?.fresh){
       // A rejection on replay says nothing about the earlier dispatch.
-      releaseProfile(attempt);message.textContent='입력 형식이 맞지 않아 접수되지 않았습니다. 내용을 수정한 후 제출해 주세요.';
+      message.textContent='입력 형식이 맞지 않아 접수되지 않았습니다. 내용을 수정한 후 제출해 주세요.';
     }else if([400,403,409,422].includes(error.status))message.textContent='이전 제출의 접수 여부를 확인할 수 없습니다. 새로 제출하지 마세요. '+privateContact;
     else message.textContent=(error.status===429?'요청이 많습니다. 잠시 기다린 후 ':'지급 정보 접수를 확인하지 못했습니다. ')
       +'이 탭에서 같은 이름과 같은 내용으로만 다시 제출해 주세요.';
@@ -130,7 +241,7 @@ async function submitProfile(e) {
 }
 function list(){item=null;const cases=assigned(),done=cases.filter(c=>status(c)==='제출 완료').length,writing=cases.filter(c=>status(c)==='작성 중 · 미제출').length,review=cases.filter(c=>status(c)==='접수 확인 필요').length;$('#app').innerHTML=`<div class="wrap listing"><div class="kicker">담당 문항</div><h1>${dept[group()]} 문항 목록</h1><p class="identity">${who.alias?esc(who.alias)+' 님':'평가자'} <a href="#entry">평가자 변경</a></p>${profileReceived?'<p class="receipt" role="status">소속 및 지급 정보가 접수되었습니다. 채점은 문항별로 별도 제출해 주세요.</p>':''}<div class="listprogress"><strong>제출 완료 ${done} / ${cases.length}문항</strong><span>작성 중 ${writing}${review?' · 접수 확인 필요 '+review:''} · 미시작 ${cases.length-done-writing-review}</span><progress value="${done}" max="${cases.length}" aria-label="문항 완료 진행률"></progress></div><ol class="rows">${cases.map((c,i)=>{const s=status(c);return `<li><a href="#case=${c.id}"><span class="serial">${String(i+1).padStart(2,'0')}</span><div><small>${esc(c.disease)}</small><p>${esc(c.question)}</p></div><span class="badge ${s==='제출 완료'?'complete':s==='작성 중 · 미제출'?'ongoing':''}">${s}</span></a></li>`}).join('')}</ol></div>`}
 const caseTabs=['근거기반 챗봇 평가','두 답변 비교'];
-function exam(c){item=c;step=0;key=caseKey(c.id);st=load(key);$('#app').innerHTML=`<section class="case"><div class="wrap"><a class="back" href="#list">← 문항 목록</a><div class="kicker">${esc(c.id)} <span>${dept[group()]} · ${esc(c.disease)}</span></div><h1>${esc(c.question)}</h1></div></section><div class="wrap"><div class="navrow"><nav aria-label="평가 단계" class="nav">${caseTabs.map((t,i)=>`<button data-step="${i}">${t}</button>`).join('')}</nav><div id="progress" class="score-progress" role="status" aria-live="polite" aria-atomic="true"></div></div><div id="stage"></div>${c.docs.length?`<details class="allpdf"><summary>이 문항의 전체 자료 PDF (${c.docs.length})</summary><p class="desc">답변에 인용되지 않은 자료도 포함됩니다.</p>${c.docs.map(d=>`<div><a class="pdf" target="_blank" rel="noopener noreferrer" href="${esc(d.url)}">${esc(d.title)} ↗</a></div>`).join('')}</details>`:''}<p class="back"><a href="#list">← 문항 목록으로 돌아가기</a></p></div>`;bindDetail()}
+function exam(c){item=c;step=0;key=caseKey(c.id);st=load(key);$('#app').innerHTML=`<section class="case"><div class="wrap"><a class="back" href="#list">← 문항 목록</a><div class="kicker">${esc(c.id)} <span>${dept[group()]} · ${esc(c.disease)}</span></div><h1>${esc(c.question)}</h1></div></section><div class="wrap"><div class="navrow"><nav aria-label="평가 단계" class="nav">${caseTabs.map((t,i)=>`<button data-step="${i}">${t}</button>`).join('')}</nav><div id="progress" class="score-progress" role="status" aria-live="polite" aria-atomic="true"></div></div><div id="stage"></div><p class="back"><a href="#list">← 문항 목록으로 돌아가기</a></p></div>`;bindDetail()}
 function cancelProfile(){pendingProfile?.abort();pendingProfile=null}
 function route(){
   const hash=location.hash;cancelProfile();cancelScore();
